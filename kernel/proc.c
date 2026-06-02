@@ -6,6 +6,34 @@
 #include "proc.h"
 #include "defs.h"
 
+
+//dia
+int
+do_rand(unsigned long *ctx)
+{
+  long hi, lo, x;
+  x = (*ctx % 0x7ffffffe) + 1;
+  hi = x / 127773;
+  lo = x % 127773;
+  x = 16807 * lo - 2836 * hi;
+  if(x < 0)
+    x += 0x7fffffff;
+  x--;
+  *ctx = x;
+  return (x);
+}
+
+unsigned long rand_next = 1;
+
+int
+rand(void)
+{
+  return (do_rand(&rand_next));
+}
+//dia
+
+
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -145,6 +173,8 @@ found:
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
+  p->tickets = 1;   //dia (default tickets, will be overridden for init)
+  p->rounds = 0;    //dia
 
   return p;
 }
@@ -226,7 +256,10 @@ userinit(void)
   
   p->cwd = namei("/");
 
+  p->tickets = 10;   //dia (lab requires init to have 10 tickets)
+
   p->state = RUNNABLE;
+
 
   release(&p->lock);
 }
@@ -278,6 +311,9 @@ kfork(void)
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
+
+  np->tickets = p->tickets;  //dia (child inherits parent's tickets)
+  np->rounds = 0;            //dia (new process starts with zero rounds)
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
@@ -421,6 +457,8 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+
+//dia
 void
 scheduler(void)
 {
@@ -429,38 +467,48 @@ scheduler(void)
 
   c->proc = 0;
   for(;;){
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
+    // Enable interrupts on this processor.
     intr_on();
-    intr_off();
 
-    int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
+    // Step 1: Count total tickets among all RUNNABLE processes.
+    int total_tickets = 0;
+    for(p = proc; p < &proc[NPROC]; p++){
       acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+      if(p->state == RUNNABLE){
+        total_tickets += p->tickets;
       }
       release(&p->lock);
     }
-    if(found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
-      asm volatile("wfi");
+
+    // If no runnable process, continue.
+    if(total_tickets == 0)
+      continue;
+
+    // Step 2: Draw a winning ticket in [0, total_tickets - 1].
+    int winning = rand() % total_tickets;
+
+    // Step 3: Find the process whose ticket range contains the winner.
+    int counter = 0;
+    for(p = proc; p < &proc[NPROC]; p++){
+      acquire(&p->lock);
+      if(p->state == RUNNABLE){
+        counter += p->tickets;
+        if(counter > winning){
+          // Step 4: Run this process.
+          p->state = RUNNING;
+          c->proc = p;
+          p->rounds++;           // Increment rounds as required by lab.
+          swtch(&c->context, &p->context);
+          c->proc = 0;
+          release(&p->lock);
+          break;
+        }
+      }
+      release(&p->lock);
     }
   }
 }
+//dia
 
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
@@ -684,7 +732,7 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printf("%d %s %s", p->pid, state, p->name);
+    printf("%d %s %s tickets=%d rounds=%d\n", p->pid, state, p->name, p->tickets, p->rounds); //dia 
     printf("\n");
   }
 }
